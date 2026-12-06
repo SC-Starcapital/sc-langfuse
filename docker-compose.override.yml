@@ -7,8 +7,8 @@ x-secrets: &secrets
 
 services:
   langfuse-worker:
-    # Built from feat/google-signin-invite-only (podman build -f worker/Dockerfile .)
-    image: localhost/sc-langfuse-worker:invite-only
+    # Built from master (podman build -f worker/Dockerfile -t localhost/sc-langfuse-worker:master .)
+    image: localhost/sc-langfuse-worker:master
     pull_policy: never
     environment: *secrets
   langfuse-web:
