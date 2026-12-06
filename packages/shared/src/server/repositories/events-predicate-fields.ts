@@ -3,15 +3,21 @@
  * `src/query-ast/sources.ts` is the semantic half): for each field id, the
  * typed expression a condition compares, the facts its conditions compile
  * from. Which events table a condition reads is the routing pass's verdict
- * on the compiled query, not a fact here. Expressions match the SQL of
- * `eventsTableUiColumnDefinitions`, except that every column is qualified
- * `e.`, so a same-named SELECT alias cannot capture it;
- * `events-predicate.golden.test.ts` holds the two to the same SQL per field,
- * condition type and operator.
+ * on the compiled query, not a fact here. Every column is qualified `e.`, so
+ * a same-named SELECT alias cannot capture it. `eventsTableUiColumnDefinitions`
+ * renders its column SQL from these expressions; the row-selection goldens
+ * (`events.golden.test.ts`) pin that SQL with a filter per column kind, and
+ * `events-predicate.golden.test.ts` checks the condition wiring against
+ * `FilterList` per field, condition type and operator.
  */
-import type { Expression, SqlBool } from "kysely";
+import { expressionBuilder, type Expression, type SqlBool } from "kysely";
 
+import type { EventsPredicateFieldId } from "../../query-ast/sources";
+import { renderClickhouseExpression } from "../query-ast/compile";
+import type { ClickHouseDatabase } from "../query-ast/schema";
+import { tokenCountFilterClickhouseType } from "../tableMappings/tokenCountFilterType";
 import {
+  arrayConcat,
   arrayLength,
   arrayMap,
   arraySum,
@@ -38,7 +44,7 @@ import {
 
 /** Facts every field compared through one expression carries. */
 type ScalarFacts = {
-  /** Bind type of a `number` condition's value; `Decimal64(12)` if unset. */
+  /** Bind type of a `number` condition's value; `Decimal128(12)` if unset. */
   numberBindType?: string;
   /** `''` and NULL count as one value. */
   emptyEqualsNull?: true;
@@ -58,32 +64,50 @@ type StringIndexFacts = {
   textIndexed?: true;
 };
 
-type Lowered<T> = (eb: EventsExpressionBuilder) => Expression<T>;
+/** A field's value, built with the expression builder `B` of the calling query. */
+type Lowered<T, B> = (eb: B) => Expression<T>;
+
+type EventsDb = { e: ClickHouseDatabase["events"] };
 
 /**
  * A field compared through one expression, kinded by its value so each
  * condition type reads the value type it needs: `string` and
  * `nullableString` take string conditions, `array` array conditions, every
  * kind option, number, date, boolean and `null` conditions. Only `string`
- * carries index facts, which read its non-null value.
+ * carries index facts, which read its non-null value. A `null` condition
+ * reads `''` as missing on `string` and `emptyEqualsNull` fields, and
+ * compares with NULL alone on the others.
+ *
+ * `B` is the expression builder the value is built with: an events read's
+ * `EventsExpressionBuilder` by default, or the builder of another host query
+ * (the dashboard score views read `scores` and joined relations). With the
+ * default, `(eb) => eb.ref("e.name")` type-checks and
+ * `(eb) => eb.ref("scores.name")` does not.
  */
-export type ScalarFieldLowering =
+export type ScalarFieldLowering<B = EventsExpressionBuilder> =
   | (ScalarFacts &
-      StringIndexFacts & { kind: "string"; value: Lowered<string> })
-  | KindedLowering<"nullableString">
-  | KindedLowering<"array">
-  | KindedLowering<"scalar">;
+      StringIndexFacts & { kind: "string"; value: Lowered<string, B> })
+  | KindedLowering<"nullableString", B>
+  | KindedLowering<"array", B>
+  | KindedLowering<"scalar", B>;
 
 /** Value type of each kind without index facts. */
 type ValueOfKind = {
   nullableString: string | null;
-  array: string[];
+  // Elements may be NULL: tuple fields of `Array(Tuple(…))` columns can be
+  // `Nullable(String)`.
+  array: Array<string | null>;
   scalar: unknown;
 };
 
-type KindedLowering<K extends keyof ValueOfKind> = ScalarFacts & {
+/**
+ * A lowering of kind `K` whose value, built with builder `B`, has
+ * {@link ValueOfKind}`[K]`: `KindedLowering<"array", B>` takes an
+ * `Array(String)` value, not a scalar one.
+ */
+type KindedLowering<K extends keyof ValueOfKind, B> = ScalarFacts & {
   kind: K;
-  value: Lowered<ValueOfKind[K]>;
+  value: Lowered<ValueOfKind[K], B>;
 };
 
 /** The keyed metadata field, stored as `e.metadata_names` / `e.metadata_values`. */
@@ -91,23 +115,39 @@ type MetadataFieldLowering = { kind: "metadata" };
 
 export type EventsFieldLowering = ScalarFieldLowering | MetadataFieldLowering;
 
-// Token counts: `usage_details` holds UInt64 counts, which a Decimal64 bind
-// overflows above ~9.2e15.
-const TOKEN_COUNT_BIND_TYPE = "Float64";
+/**
+ * A keyed metadata field stored as one `Map(String, String)` column, e.g.
+ * `scores.metadata`; `map` builds the column with the host builder `B`.
+ */
+type MapMetadataFieldLowering<B> = {
+  kind: "mapMetadata";
+  map: Lowered<Record<string, string>, B>;
+};
+
+/**
+ * What `lowerFieldCondition` takes from any host query: a value lowering, or
+ * a metadata map. Events reads keep their metadata arrays apart
+ * ({@link EventsFieldLowering}).
+ */
+export type FieldLowering<B> =
+  | ScalarFieldLowering<B>
+  | MapMetadataFieldLowering<B>;
+
+const TOKEN_COUNT_BIND_TYPE = tokenCountFilterClickhouseType;
 // Seconds: Decimal64(12) overflows past ~40 minutes.
 const SECONDS_BIND_TYPE = "Decimal64(3)";
 
 const text = (
-  value: Lowered<string>,
+  value: Lowered<string, EventsExpressionBuilder>,
   opts: ScalarFacts & StringIndexFacts = {},
 ): ScalarFieldLowering => ({ kind: "string", value, ...opts });
 
 const lowering =
   <K extends keyof ValueOfKind>(kind: K) =>
   (
-    value: Lowered<ValueOfKind[K]>,
+    value: Lowered<ValueOfKind[K], EventsExpressionBuilder>,
     opts: ScalarFacts = {},
-  ): KindedLowering<K> => ({ kind, value, ...opts });
+  ): KindedLowering<K, EventsExpressionBuilder> => ({ kind, value, ...opts });
 
 const nullableText = lowering("nullableString");
 const array = lowering("array");
@@ -173,14 +213,48 @@ const skillVersions = (skills: Expression<unknown[]>) =>
     "skill",
   );
 
+/** `e.<skills>.skillName` */
+const skillNames = (
+  eb: EventsExpressionBuilder,
+  skills: "e.skills_resource_loaded" | "e.skills_available",
+) => tupleElement<string[]>(eb.ref(skills), "skillName");
+
 /**
- * Lowering per field id of `eventsPredicateSource`. Score and comment fields
- * are absent: they need a join or aggregation the host query owns, which a
- * WHERE-only condition cannot express.
+ * Fields of `eventsPredicateSource` without a lowering: score, comment and
+ * topic conditions need a join, aggregation or subquery the host query owns,
+ * which a WHERE-only condition cannot express. An id the source lacks fails
+ * `tsc`.
  */
-export const EVENTS_FIELD_LOWERINGS: Readonly<
-  Record<string, EventsFieldLowering>
-> = {
+const EVENTS_FIELD_IDS_WITHOUT_LOWERING = [
+  "scores_avg",
+  "score_categories",
+  "score_booleans",
+  "trace_scores_avg",
+  "trace_score_categories",
+  "trace_score_booleans",
+  "commentCount",
+  "commentContent",
+  "topics",
+] as const satisfies readonly EventsPredicateFieldId[];
+
+type EventsFieldIdWithoutLowering =
+  (typeof EVENTS_FIELD_IDS_WITHOUT_LOWERING)[number];
+
+/** A field of `eventsPredicateSource` that {@link EVENTS_FIELD_LOWERINGS} lowers. */
+type EventsLoweredFieldId = Exclude<
+  EventsPredicateFieldId,
+  EventsFieldIdWithoutLowering
+>;
+
+/** A lowered field compared through one expression: all but `metadata`. */
+export type EventsScalarFieldId = Exclude<EventsLoweredFieldId, "metadata">;
+
+/**
+ * Lowering per field id of `eventsPredicateSource`. A source field missing
+ * here, or a key the source lacks, fails `tsc`; a field the predicate cannot
+ * lower goes in {@link EVENTS_FIELD_IDS_WITHOUT_LOWERING}.
+ */
+export const EVENTS_FIELD_LOWERINGS = {
   id: text((eb) => eb.ref("e.span_id")),
   traceId: text((eb) => eb.ref("e.trace_id")),
   startTime: scalar((eb) => eb.ref("e.start_time")),
@@ -271,18 +345,43 @@ export const EVENTS_FIELD_LOWERINGS: Readonly<
     emptyEqualsNull: true,
   }),
   experimentName: text((eb) => eb.ref("e.experiment_name")),
-  skillsNamesLoaded: array((eb) =>
-    tupleElement<string[]>(eb.ref("e.skills_resource_loaded"), "skillName"),
-  ),
+  skillsNamesLoaded: array((eb) => skillNames(eb, "e.skills_resource_loaded")),
   skillsVersionsLoaded: array((eb) =>
     skillVersions(eb.ref("e.skills_resource_loaded")),
   ),
-  skillNamesAvailable: array((eb) =>
-    tupleElement<string[]>(eb.ref("e.skills_available"), "skillName"),
-  ),
+  skillNamesAvailable: array((eb) => skillNames(eb, "e.skills_available")),
   skillVersionsAvailable: array((eb) =>
     skillVersions(eb.ref("e.skills_available")),
   ),
+  skillNames: array((eb) =>
+    arrayConcat(
+      skillNames(eb, "e.skills_resource_loaded"),
+      skillNames(eb, "e.skills_available"),
+    ),
+  ),
+  skillVersions: array((eb) =>
+    arrayConcat(
+      skillVersions(eb.ref("e.skills_resource_loaded")),
+      skillVersions(eb.ref("e.skills_available")),
+    ),
+  ),
+  // Paired with the skill version id, so a match stays within one loaded
+  // resource.
+  skillFilesLoaded: array((eb) =>
+    arrayMap(
+      (skill) =>
+        concat(
+          tupleElement(skill, "langfuseSkillId"),
+          literal("/"),
+          tupleElement(skill, "filePath"),
+        ),
+      eb.ref("e.skills_resource_loaded"),
+      "skill",
+    ),
+  ),
+  parentObservationId: text((eb) => eb.ref("e.parent_span_id"), {
+    emptyEqualsNull: true,
+  }),
   toolNames: array((eb) => mapKeys(eb.ref("e.tool_definitions"))),
   calledToolNames: array((eb) => eb.ref("e.tool_call_names")),
   toolDefinitions: scalar((eb) =>
@@ -292,4 +391,31 @@ export const EVENTS_FIELD_LOWERINGS: Readonly<
   isExperimentItemRootSpan: scalar((eb) =>
     eb("e.experiment_item_root_span_id", "=", eb.ref("e.span_id")),
   ),
+} satisfies Record<EventsScalarFieldId, ScalarFieldLowering> & {
+  metadata: MetadataFieldLowering;
 };
+
+/**
+ * Lowering of field `id`, or `undefined` for an id without one: score,
+ * comment, topic and unknown ids, `Object.prototype` names included. For
+ * untyped ids; with an {@link EventsScalarFieldId}, index
+ * {@link EVENTS_FIELD_LOWERINGS} directly.
+ */
+export function eventsFieldLowering(
+  id: string,
+): EventsFieldLowering | undefined {
+  return Object.hasOwn(EVENTS_FIELD_LOWERINGS, id)
+    ? // `Object.hasOwn` doesn't narrow `id`; a `string` index is TS7053.
+      EVENTS_FIELD_LOWERINGS[id as EventsLoweredFieldId]
+    : undefined;
+}
+
+/**
+ * SQL text of a lowering's expression, for the raw-SQL column mappings:
+ * `e.span_id` for the `id` field.
+ */
+export function eventsLoweringSql(lowering: ScalarFieldLowering): string {
+  return renderClickhouseExpression(
+    lowering.value(expressionBuilder<EventsDb, "e">()),
+  );
+}

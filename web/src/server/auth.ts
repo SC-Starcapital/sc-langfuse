@@ -1,6 +1,5 @@
 /* eslint-disable no-nested-ternary, @typescript-eslint/no-use-before-define */
 import { type GetServerSidePropsContext } from "next";
-import { isTopicsProjectEnabled } from "@langfuse/shared/topics/server";
 import {
   getServerSession,
   type NextAuthOptions,
@@ -17,7 +16,7 @@ import {
 import {
   parseFlags,
   parseFlagsWithOrganizationDefaults,
-} from "@/src/features/feature-flags/server/parseFlags";
+} from "@/src/features/feature-flags/utils";
 import {
   isGatewayDeployedOnInstance,
   isGatewayEnabledForOrganization,
@@ -85,7 +84,8 @@ import {
   verifyTurnstileToken,
 } from "@/src/features/auth/server/verifyTurnstile";
 import { z } from "zod";
-import { CloudConfigSchema, projectRoleAccessRights } from "@langfuse/shared";
+import { CloudConfigSchema } from "@langfuse/shared";
+import { OrganizationId, ProjectId } from "@langfuse/shared/rbac";
 import {
   CustomSSOProvider,
   GitHubEnterpriseProvider,
@@ -94,27 +94,30 @@ import {
   sendResetPasswordVerificationRequest,
   instrumentAsync,
   logger,
-  resolveProjectRole,
   isLangfuseAITracingConfigured,
   shouldSkipScoresDedup,
   isForceV3ExperienceProject,
-} from "@langfuse/shared/src/server";
-import {
   getOrganizationPlanServerSide,
   getSelfHostedInstancePlanServerSide,
-} from "@/src/features/entitlements/server/getPlan";
+} from "@langfuse/shared/src/server";
+import { isPublicSharingDisabledByInstance } from "@/src/ee/features/public-sharing/server/publicSharing";
 import { getSSOBlockedDomains } from "@/src/features/auth-credentials/server/signupApiHandler";
 import {
   type EmailCodeRequest,
   normalizeEmailIdentifier,
 } from "@/src/features/auth-credentials/lib/credentialsServerUtils";
-import { createSupportEmailHash } from "@/src/features/support-chat/createSupportEmailHash";
 import {
   canToggleV4,
   isV4UpgradeUiAvailable,
 } from "@/src/features/events/lib/v4Rollout";
 import { canCreateOrganizations } from "@/src/features/organizations/server/canCreateOrganizations";
 import { isSignupOnboardingEnabled } from "@/src/features/onboarding/server/onboardingService";
+import {
+  adminContext,
+  getPoliciesForUser,
+} from "@/src/features/auth/policy/contextResolver";
+import { authorize } from "@/src/features/rbac/authorize";
+import { type Policy } from "@/src/features/rbac/types";
 
 const staticProviders: Provider[] = [
   CredentialsProvider({
@@ -884,65 +887,79 @@ export async function getAuthOptions(
           const loginAt = await getSessionLoginAt(token.email!);
           token.loginAt = loginAt.getTime();
         }
+        // The session callback serves the avatar from the database, so the
+        // token never needs it. Providers can supply the image as a base64
+        // data URL (Azure AD embeds the Microsoft Graph photo), which can grow
+        // the chunked session cookies past the request-header limits of
+        // proxies and WAFs in front of Langfuse, so they reject every request
+        // from that browser.
+        delete token.picture;
         return token;
       },
       async session({ session, token }): Promise<Session> {
         return instrumentAsync({ name: "next-auth-session" }, async (span) => {
-          const dbUser = await prisma.user.findUnique({
-            where: {
-              email: token.email!.toLowerCase(),
-              OR: [
-                { sessionsExpiredAt: null },
-                {
-                  // Strict: a token issued in the same millisecond as revocation
-                  // is treated as revoked.
-                  sessionsExpiredAt: {
-                    lt: new Date(token.loginAt ?? 0),
-                  },
+          // `sub` is the id of the user the token was issued for. Requiring it
+          // to match keeps a token from resolving to a later account that
+          // reuses the email, e.g. after the original account was deleted.
+          // A token without `sub` resolves to no user: Prisma would drop
+          // `id: undefined` from the filter and match on email alone.
+          const dbUser = !token.sub
+            ? null
+            : await prisma.user.findUnique({
+                where: {
+                  id: token.sub,
+                  email: token.email!.toLowerCase(),
+                  OR: [
+                    { sessionsExpiredAt: null },
+                    {
+                      // Strict: a token issued in the same millisecond as revocation
+                      // is treated as revoked.
+                      sessionsExpiredAt: {
+                        lt: new Date(token.loginAt ?? 0),
+                      },
+                    },
+                  ],
                 },
-              ],
-            },
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              image: true,
-              emailVerified: true,
-              password: true,
-              createdAt: true,
-              featureFlags: true,
-              v4BetaEnabled: true,
-              supportAccess: true,
-              instanceOwner: true,
-              organizationMemberships: {
-                // Newest first so demo project is last for the `project/~/` sentinel
-                orderBy: {
-                  createdAt: "desc",
-                },
-                include: {
-                  organization: {
+                select: {
+                  id: true,
+                  name: true,
+                  email: true,
+                  image: true,
+                  password: true,
+                  createdAt: true,
+                  featureFlags: true,
+                  v4BetaEnabled: true,
+                  supportAccess: true,
+                  instanceOwner: true,
+                  organizationMemberships: {
+                    // Newest first so demo project is last for the `project/~/` sentinel
+                    orderBy: {
+                      createdAt: "desc",
+                    },
                     include: {
-                      projects: {
-                        where: {
-                          deletedAt: {
-                            equals: null,
+                      organization: {
+                        include: {
+                          projects: {
+                            where: {
+                              deletedAt: {
+                                equals: null,
+                              },
+                            },
+                            orderBy: {
+                              createdAt: "desc",
+                            },
                           },
                         },
-                        orderBy: {
-                          createdAt: "desc",
+                      },
+                      ProjectMemberships: {
+                        include: {
+                          project: true,
                         },
                       },
                     },
                   },
-                  ProjectMemberships: {
-                    include: {
-                      project: true,
-                    },
-                  },
                 },
-              },
-            },
-          });
+              });
 
           span.setAttribute("langfuse.user.id", dbUser?.id ?? "");
           // Support engineers with an unexpired ConductorOne grant see the
@@ -951,18 +968,11 @@ export async function getAuthOptions(
             ...(dbUser?.organizationMemberships ?? []),
             ...(await getSupportAccessMemberships(dbUser)),
           ];
-          // Instance owners act as OWNER everywhere, including organizations
-          // where their own membership has a lower role.
-          // Other organizations are appended last so the user's own keep
-          // their order.
+          // Instance owners also see organizations without a membership,
+          // appended last so the user's own keep their order. Their OWNER
+          // access comes from sessionPolicies.
           const organizationMemberships = [
-            ...(isInstanceOwner(dbUser)
-              ? ownMemberships.map((m) => ({
-                  ...m,
-                  role: "OWNER" as const,
-                  ProjectMemberships: [],
-                }))
-              : ownMemberships),
+            ...ownMemberships,
             ...(await getInstanceOwnerMemberships(
               dbUser,
               ownMemberships.map((m) => m.organization.id),
@@ -1005,9 +1015,11 @@ export async function getAuthOptions(
             v4WriteMode,
             dualPreviewAvailable,
           });
+          const policies = await sessionPolicies(dbUser);
 
           return {
             ...session,
+            policies,
             environment: {
               enableExperimentalFeatures:
                 env.LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES === "true",
@@ -1019,12 +1031,12 @@ export async function getAuthOptions(
               selfHostedInstancePlan: getSelfHostedInstancePlanServerSide(),
               v4WriteMode,
               apiKeyProjectRoleSelectionEnabled:
-                env.API_AUTH_MIGRATION === "enforce" &&
                 env.API_KEY_PROJECT_ROLES_ENABLE === "true",
               apiKeyOrgRoleSelectionEnabled:
-                env.API_AUTH_MIGRATION === "enforce" &&
                 env.API_KEY_ORG_ROLES_ENABLE === "true",
               accessAuditLogMode: env.LANGFUSE_AUDIT_LOG_ACCESS_EVENTS,
+              publicSharingDisabledByInstance:
+                isPublicSharingDisabledByInstance(),
             },
             user:
               dbUser !== null
@@ -1033,9 +1045,6 @@ export async function getAuthOptions(
                     id: dbUser.id,
                     name: dbUser.name,
                     email: dbUser.email,
-                    emailSupportHash: dbUser.email
-                      ? createSupportEmailHash(dbUser.email)
-                      : undefined,
                     image: dbUser.image,
                     v4BetaEnabled,
                     v4UpgradeUiAvailable,
@@ -1070,7 +1079,6 @@ export async function getAuthOptions(
                         return {
                           id: orgMembership.organization.id,
                           name: orgMembership.organization.name,
-                          role: orgMembership.role,
                           supportAccess: "supportAccess" in orgMembership,
                           instanceOwnerAccess:
                             "instanceOwnerAccess" in orgMembership,
@@ -1085,6 +1093,8 @@ export async function getAuthOptions(
                             orgMembership.organization.aiTelemetryEnabled,
                           accessAuditLogEnabled:
                             orgMembership.organization.accessAuditLogEnabled,
+                          publicSharingDisabled:
+                            orgMembership.organization.publicSharingDisabled,
                           featureFlags: parseFlagsWithOrganizationDefaults(
                             dbUser.featureFlags,
                             orgMembership.organization.featureFlagOrgDefaults,
@@ -1097,22 +1107,22 @@ export async function getAuthOptions(
                           ),
                           cloudConfig: parsedCloudConfig.data,
                           projects: orgMembership.organization.projects
+                            // Only include projects the user can read
+                            .filter(
+                              (project) =>
+                                authorize(
+                                  { policies },
+                                  OrganizationId(orgMembership.organization.id),
+                                  "project:read",
+                                  ProjectId(project.id),
+                                ).success,
+                            )
                             .map((project) => {
-                              const projectRole = resolveProjectRole({
-                                projectId: project.id,
-                                projectMemberships:
-                                  orgMembership.ProjectMemberships,
-                                orgMembershipRole: orgMembership.role,
-                              });
                               return {
                                 id: project.id,
                                 name: project.name,
-                                role: projectRole,
                                 retentionDays: project.retentionDays,
                                 hasTraces: project.hasTraces,
-                                topicsEnabled: isTopicsProjectEnabled(
-                                  project.id,
-                                ),
                                 scoreEditsDisabled: shouldSkipScoresDedup(
                                   project.id,
                                 ),
@@ -1127,13 +1137,7 @@ export async function getAuthOptions(
                                   >) ?? {},
                                 createdAt: project.createdAt.toISOString(),
                               };
-                            })
-                            // Only include projects where the user has the required role
-                            .filter((project) =>
-                              projectRoleAccessRights[project.role].includes(
-                                "project:read",
-                              ),
-                            ),
+                            }),
 
                           // Enables features/entitlements based on the plan of the organization, either cloud or EE version when self-hosting
                           // If you edit this line, you risk executing code that is not MIT licensed (contained in /ee folders, see LICENSE)
@@ -1143,7 +1147,6 @@ export async function getAuthOptions(
                         };
                       },
                     ),
-                    emailVerified: dbUser.emailVerified?.toISOString(),
                     featureFlags: parseFlags(dbUser.featureFlags, {
                       v4BetaEnabled,
                     }),
@@ -1442,3 +1445,14 @@ const sanitizeServerSessionCallbackUrl = (
     },
   );
 };
+
+/** sessionPolicies loads the signed-in user's policy set, and none for a token without a live user. */
+async function sessionPolicies(
+  user: { id: string; email: string | null; instanceOwner: boolean } | null,
+): Promise<Policy[][]> {
+  if (!user) return [];
+  // OWNER in every organization; replaces the user's own roles, which would
+  // otherwise override the wildcard grant where they are a member.
+  if (isInstanceOwner(user)) return adminContext().policies;
+  return [await getPoliciesForUser(prisma, user.id)];
+}

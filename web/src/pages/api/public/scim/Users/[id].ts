@@ -1,25 +1,28 @@
 import { cors, runMiddleware } from "@/src/features/public-api/server/cors";
 import { auditLog } from "@/src/features/audit-logs/auditLog";
+import { deleteSessionViewsWithoutProjectAccess } from "@/src/features/sessions/server/fns/deleteSessionViewsWithoutProjectAccess";
 import {
   createOrgMembership,
   deleteOrgMembership,
   updateOrgMembership,
 } from "@langfuse/shared/memberships";
-import {
-  deleteUserBoundApiKeys,
-  evictRevokedApiKeys,
-} from "@/src/features/ai-gateway/server/apiKey/userBoundApiKeys";
 import { Prisma, prisma, type User, type Role } from "@langfuse/shared/src/db";
 import { logger, withSerializableRetry } from "@langfuse/shared/src/server";
-import { isBaseError, LangfuseConflictError } from "@langfuse/shared";
+import { deleteApiKeys } from "@/src/features/apiKey/apiKeyService";
+import { withPrisma } from "@/src/features/context/withPrisma";
+import { evictUserAccessCaches } from "@/src/features/rbac/server/evictUserAccessCaches";
+import {
+  isBaseError,
+  LangfuseConflictError,
+  hasEntitlementBasedOnPlan,
+} from "@langfuse/shared";
 import { z } from "zod";
 import { type NextApiRequest, type NextApiResponse } from "next";
-import { assertValidOwnershipChange } from "@/src/ee/features/admin-api/server/memberships";
+import { assertValidOrgOwnershipChange } from "@/src/features/rbac/server/ownershipChange";
 import { requireGatewayEnabledForRole } from "@/src/features/ai-gateway/server/availability";
 import { getSfdcService } from "@/src/ee/features/sfdc-sync/server/sfdcService";
 import { type AuthorizationContext } from "@/src/features/auth/policy/types";
-import { hasEntitlementBasedOnPlan } from "@/src/features/entitlements/server/hasEntitlement";
-import { shadowAuth } from "@/src/features/public-api/server/shadowAuth";
+import { enforceAuth } from "@/src/features/public-api/server/enforceAuth";
 import { writeScimError } from "@/src/features/public-api/server/writeError";
 
 // Parse the first valid role from a SCIM `roles` array. Returns undefined when
@@ -66,7 +69,7 @@ async function provisionMembership({
   apiKeyId: string;
   email: string | null;
   role?: Role;
-  ctx: AuthorizationContext | undefined;
+  ctx: AuthorizationContext;
 }): Promise<ProvisionOutcome> {
   // Apply an explicit role to an existing membership. The membership is
   // re-read INSIDE the Serializable transaction so the no-op check, the
@@ -90,7 +93,7 @@ async function provisionMembership({
         if (current.role === targetRole) {
           return { t: "unchanged" as const, role: current.role };
         }
-        await assertValidOwnershipChange({
+        await assertValidOrgOwnershipChange({
           tx,
           context: ctx,
           orgId,
@@ -103,6 +106,7 @@ async function provisionMembership({
           userId,
           role: targetRole,
         });
+        await deleteSessionViewsWithoutProjectAccess(tx, { userId, orgId });
         return {
           t: "updated" as const,
           before: current,
@@ -117,6 +121,7 @@ async function provisionMembership({
         return { kind: "unchanged", role: result.role };
       }
 
+      await evictUserAccessCaches(prisma, { orgId, userIds: [userId] });
       await auditLog({
         resourceType: "orgMembership",
         resourceId: result.after.id,
@@ -166,7 +171,7 @@ async function provisionMembership({
 
   // Missing → create with the explicit role when provided, otherwise NONE.
   const roleToCreate: Role = role ?? "NONE";
-  await assertValidOwnershipChange({
+  await assertValidOrgOwnershipChange({
     tx: prisma,
     context: ctx,
     orgId,
@@ -252,7 +257,7 @@ async function deprovisionOrReject(
   orgId: string,
   apiKeyId: string,
   email: string | null,
-  ctx: AuthorizationContext | undefined,
+  ctx: AuthorizationContext,
 ): Promise<void> {
   try {
     const outcome = await withSerializableRetry(prisma, async (tx) => {
@@ -269,20 +274,20 @@ async function deprovisionOrReject(
       if (!membership) {
         return { result: "noop" as const };
       }
-      await assertValidOwnershipChange({
+      await assertValidOrgOwnershipChange({
         tx,
         context: ctx,
         orgId,
         from: membership.role,
       });
       await deleteOrgMembership(tx, { orgId, userId });
-      const revokedKeys = await deleteUserBoundApiKeys(tx, { userId, orgId });
-      return { result: "deleted" as const, membership, revokedKeys };
+      await deleteApiKeys(withPrisma(ctx, tx), { userId, orgId });
+      await deleteSessionViewsWithoutProjectAccess(tx, { userId, orgId });
+      return { result: "deleted" as const, membership };
     });
 
     // Only audit and sync when a membership was actually removed.
     if (outcome.result === "deleted") {
-      await evictRevokedApiKeys(outcome.revokedKeys, { apiKeyId });
       await auditLog({
         resourceType: "orgMembership",
         resourceId: outcome.membership.id,
@@ -328,13 +333,12 @@ export default async function handler(
   }
 
   // CHECK AUTH
-  const authCheck = await shadowAuth({
+  const authCheck = await enforceAuth({
     req,
     action:
       req.method === "GET"
         ? "organizationMembers:read"
         : "organizationMembers:CUD",
-    allowedAccessLevels: ["organization"],
   });
   if (!authCheck.success) {
     return writeScimError(res, authCheck.error);
@@ -499,7 +503,7 @@ async function handlePatch(
   user: User,
   orgId: string,
   apiKeyId: string,
-  ctx: AuthorizationContext | undefined,
+  ctx: AuthorizationContext,
 ) {
   let body = req.body;
 
@@ -598,7 +602,7 @@ async function handlePut(
   user: User,
   orgId: string,
   apiKeyId: string,
-  ctx: AuthorizationContext | undefined,
+  ctx: AuthorizationContext,
 ) {
   let body = req.body;
 
@@ -701,7 +705,7 @@ async function handleDelete(
   user: User,
   orgId: string,
   apiKeyId: string,
-  ctx: AuthorizationContext | undefined,
+  ctx: AuthorizationContext,
 ) {
   if (!(await requireOrgMembership(res, orgId, user.id))) {
     return;

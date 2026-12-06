@@ -26,28 +26,38 @@ async function createUser(instanceOwner = false) {
 
 async function createForeignOrg() {
   const org = await prisma.organization.create({
-    data: { name: `Instance Owner Org ${randomUUID()}` },
+    data: {
+      name: `Instance Owner Org ${randomUUID()}`,
+      projects: { create: { name: "Instance Owner Project" } },
+    },
+    include: { projects: true },
   });
-  return org.id;
+  return { orgId: org.id, projectId: org.projects[0].id };
 }
 
-async function sessionFor(email: string): Promise<Session> {
+async function sessionFor(user: {
+  id: string;
+  email: string | null;
+}): Promise<Session> {
   const sessionCallback = (await getAuthOptions()).callbacks
     ?.session as (params: { session: Session; token: JWT }) => Promise<Session>;
   return sessionCallback({
     session: { expires: "1", user: null } as unknown as Session,
-    token: { email, loginAt: Date.now() },
+    token: { sub: user.id, email: user.email, loginAt: Date.now() },
   });
 }
 
-async function callerFor(email: string) {
-  const session = await sessionFor(email);
+async function callerFor(user: { id: string; email: string | null }) {
+  const session = await sessionFor(user);
   const ctx = createInnerTRPCContext({ session, headers: {} });
   return appRouter.createCaller({ ...ctx, prisma });
 }
 
-async function orgInSession(email: string, orgId: string) {
-  const session = await sessionFor(email);
+async function orgInSession(
+  user: { id: string; email: string | null },
+  orgId: string,
+) {
+  const session = await sessionFor(user);
   return session.user?.organizations.find((org) => org.id === orgId);
 }
 
@@ -56,25 +66,25 @@ const isOwnerInDb = async (userId: string) =>
     .instanceOwner;
 
 describe("instance owner session", () => {
-  it("adds organizations without a membership as OWNER, only for owners", async () => {
-    const orgId = await createForeignOrg();
+  it("adds organizations without a membership with their projects, only for owners", async () => {
+    const { orgId, projectId } = await createForeignOrg();
     const owner = await createUser(true);
     const normalUser = await createUser();
 
-    expect(await orgInSession(owner.email!, orgId)).toMatchObject({
-      role: "OWNER",
+    // projects are listed only when the session's policies authorize project:read
+    expect(await orgInSession(owner, orgId)).toMatchObject({
       instanceOwnerAccess: true,
+      projects: [expect.objectContaining({ id: projectId })],
     });
-    expect(await orgInSession(normalUser.email!, orgId)).toBeUndefined();
+    expect(await orgInSession(normalUser, orgId)).toBeUndefined();
   });
 
   it("treats the bootstrap email as an owner without the database flag", async () => {
-    const orgId = await createForeignOrg();
+    const { orgId } = await createForeignOrg();
     const user = await createUser();
     (env as any).LANGFUSE_INIT_INSTANCE_OWNER_EMAIL = user.email;
 
-    expect(await orgInSession(user.email!, orgId)).toMatchObject({
-      role: "OWNER",
+    expect(await orgInSession(user, orgId)).toMatchObject({
       instanceOwnerAccess: true,
     });
   });
@@ -84,7 +94,7 @@ describe("instanceAdmin router", () => {
   it("rejects a non-owner as NOT_FOUND and promotes nobody", async () => {
     const normalUser = await createUser();
     const target = await createUser();
-    const caller = await callerFor(normalUser.email!);
+    const caller = await callerFor(normalUser);
 
     await expect(
       caller.instanceAdmin.promote({ email: target.email! }),
@@ -95,7 +105,7 @@ describe("instanceAdmin router", () => {
   it("lets an owner promote a user but not demote themselves or the bootstrap owner", async () => {
     const owner = await createUser(true);
     const target = await createUser();
-    const caller = await callerFor(owner.email!);
+    const caller = await callerFor(owner);
 
     await caller.instanceAdmin.promote({ email: target.email! });
     expect(await isOwnerInDb(target.id)).toBe(true);

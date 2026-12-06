@@ -1,4 +1,4 @@
-import { SettingsTable } from "@/src/components/SettingsTable/SettingsTable";
+import { TableCard } from "@/src/components/TableCard/TableCard";
 import { createDateTableColumn } from "@/src/components/design-system/table/columns/createDateTableColumn";
 import { createLinkTableColumn } from "@/src/components/design-system/table/columns/createLinkTableColumn";
 import { createNumberTableColumn } from "@/src/components/design-system/table/columns/createNumberTableColumn";
@@ -57,7 +57,7 @@ export function InstanceOrganizationsTable() {
   const organizations = api.instanceAdmin.organizations.useQuery();
 
   return (
-    <SettingsTable
+    <TableCard
       tableName="instanceAdminOrganizations"
       columns={columns}
       data={asyncTableData(organizations)}

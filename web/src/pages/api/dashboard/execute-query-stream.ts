@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import type { NextApiRequest, NextApiResponse } from "next";
 import * as z from "zod/v4";
 import {
@@ -5,13 +6,12 @@ import {
   isRow,
   isException,
   ClickHouseResourceError,
+  // oxlint-disable-next-line @repo/no-restricted-clickhouse-imports -- existing use of the legacy ClickHouse query layer
   queryClickhouseWithProgress,
   logger,
 } from "@langfuse/shared/src/server";
-import { RESOURCE_LIMIT_ERROR_MESSAGE } from "@langfuse/shared";
 
 import { getServerAuthSession } from "@/src/server/auth";
-import { sendAdminAccessWebhook } from "@/src/server/adminAccessWebhook";
 import {
   prepareExecuteQuery,
   toClickhouseQueryOpts,
@@ -37,6 +37,30 @@ function formatSSEEvent(event: SSEEvent): string {
       return `event: done\ndata: {}\n\n`;
     case "error":
       return `event: error\ndata: ${JSON.stringify({ message: event.message })}\n\n`;
+  }
+}
+
+async function writeSSEEvent(
+  res: NextApiResponse,
+  event: SSEEvent,
+  clientClosed: AbortSignal,
+): Promise<boolean> {
+  if (clientClosed.aborted) {
+    return false;
+  }
+
+  if (res.write(formatSSEEvent(event))) {
+    return true;
+  }
+
+  try {
+    await once(res, "drain", { signal: clientClosed });
+    return !clientClosed.aborted;
+  } catch (error) {
+    if (clientClosed.aborted) {
+      return false;
+    }
+    throw error;
   }
 }
 
@@ -84,14 +108,6 @@ export default async function handler(
     return;
   }
 
-  if (sessionProject.organization.supportAccess === true) {
-    await sendAdminAccessWebhook({
-      email: session.user.email,
-      projectId,
-      orgId: sessionProject.organization.id,
-    });
-  }
-
   if (session.user.v4BetaEnabled !== true) {
     res.status(400).json({
       message: "Streaming is only supported for v4-enabled dashboard queries",
@@ -125,7 +141,8 @@ export default async function handler(
   // consumed, while the response lives for the whole stream — its close
   // fires on a client disconnect mid-stream (and only after res.end() on
   // the happy path, where the loop has already finished).
-  res.on("close", () => clientClosed.abort());
+  const onClientClosed = () => clientClosed.abort();
+  res.on("close", onClientClosed);
 
   try {
     const prepared = await prepareExecuteQuery({
@@ -152,30 +169,48 @@ export default async function handler(
       },
     })) {
       if (isProgressRow(event)) {
-        res.write(
-          formatSSEEvent({ type: "progress", progress: event.progress }),
-        );
+        if (
+          !(await writeSSEEvent(
+            res,
+            { type: "progress", progress: event.progress },
+            clientClosed.signal,
+          ))
+        ) {
+          break;
+        }
       } else if (isRow<Record<string, unknown>>(event)) {
-        res.write(formatSSEEvent({ type: "row", row: event.row }));
+        if (
+          !(await writeSSEEvent(
+            res,
+            { type: "row", row: event.row },
+            clientClosed.signal,
+          ))
+        ) {
+          break;
+        }
       } else if (isException(event)) {
-        const isResource =
-          ClickHouseResourceError.wrapIfResourceError(
-            new Error(event.exception),
-          ) instanceof ClickHouseResourceError;
+        const exception = ClickHouseResourceError.wrapIfResourceError(
+          new Error(event.exception),
+        );
         logger.error(
           `[execute-query-stream] ClickHouse exception: ${event.exception}`,
           { projectId },
         );
-        const userMessage = isResource
-          ? RESOURCE_LIMIT_ERROR_MESSAGE
-          : event.exception;
-        res.write(formatSSEEvent({ type: "error", message: userMessage }));
+        const userMessage =
+          exception instanceof ClickHouseResourceError
+            ? exception.adviceMessage
+            : event.exception;
+        await writeSSEEvent(
+          res,
+          { type: "error", message: userMessage },
+          clientClosed.signal,
+        );
         return;
       }
     }
 
     if (!clientClosed.signal.aborted) {
-      res.write(formatSSEEvent({ type: "done" }));
+      await writeSSEEvent(res, { type: "done" }, clientClosed.signal);
     }
   } catch (error) {
     if (!clientClosed.signal.aborted) {
@@ -185,16 +220,20 @@ export default async function handler(
       });
       const message = (() => {
         if (error instanceof ClickHouseResourceError) {
-          return RESOURCE_LIMIT_ERROR_MESSAGE;
+          return error.adviceMessage;
         }
         if (error instanceof Error) {
           return error.message;
         }
         return "Internal server error";
       })();
-      res.write(formatSSEEvent({ type: "error", message }));
+      await writeSSEEvent(res, { type: "error", message }, clientClosed.signal);
     }
   } finally {
-    res.end();
+    try {
+      res.end();
+    } finally {
+      res.removeListener("close", onClientClosed);
+    }
   }
 }

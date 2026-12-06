@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useForm } from "react-hook-form";
 
-import { SettingsTable } from "@/src/components/SettingsTable/SettingsTable";
+import { TableCard } from "@/src/components/TableCard/TableCard";
 import { ConfirmationDialogController } from "@/src/components/design-system/ConfirmationDialogController/ConfirmationDialogController";
 import { Form } from "@/src/components/design-system/Form/Form";
 import { createBadgeListTableColumn } from "@/src/components/design-system/table/columns/createBadgeListTableColumn";
@@ -117,7 +117,7 @@ function SystemOwnersTable({
   );
 
   return (
-    <SettingsTable
+    <TableCard
       tableName="instanceAdminOwners"
       columns={columns}
       data={data}
