@@ -875,19 +875,6 @@ export default function SignInPage({
             enter,
           )}
         >
-          {isLangfuseCloud && (
-            <div className="bg-card mb-4 rounded-2xl p-3 text-center text-sm shadow-sm sm:px-6">
-              If you are experiencing issues signing in, please force refresh
-              this page (CMD + SHIFT + R) or clear your browser cache.{" "}
-              <a
-                href="mailto:support@langfuse.com"
-                className="text-link hover:text-link-hover cursor-pointer text-xs font-bold whitespace-nowrap"
-              >
-                (contact us)
-              </a>
-            </div>
-          )}
-
           {isLangfuseCloud && <CloudRegionSwitch />}
 
           {/* double bezel: outer tray + inner plate with concentric radii */}
@@ -1043,6 +1030,19 @@ export default function SignInPage({
               ) : null}
             </div>
           </div>
+          {isLangfuseCloud && (
+            <p className="text-muted-foreground mt-6 text-center text-xs">
+              Trouble signing into your account?{" "}
+              <Link
+                className="text-link hover:text-link-hover inline-block max-w-full truncate align-middle text-xs leading-normal font-bold"
+                href="mailto:support@langfuse.com"
+                title="Contact us"
+                prefetch={false}
+              >
+                Contact us
+              </Link>
+            </p>
+          )}
           {env.NEXT_PUBLIC_LANGFUSE_CLOUD_REGION !== undefined && (
             <CloudPrivacyNotice action="signing in" />
           )}
